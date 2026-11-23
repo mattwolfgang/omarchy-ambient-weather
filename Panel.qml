@@ -89,6 +89,15 @@ Panel {
     keyCatcher.forceActiveFocus()
   }
 
+  // A real JS array copy of value (at most limit items), or null if it isn't
+  // a list. Since Qt 6.12, an array inside an object passed through a `var`
+  // signal argument (Helper's done) arrives as a list wrapper for which
+  // Array.isArray is false, so check for array-like values too.
+  function list(value, limit) {
+    if (!value || typeof value !== "object" || typeof value.length !== "number") return null
+    return Array.prototype.slice.call(value, 0, limit)
+  }
+
   function str(value, limit) {
     return typeof value === "string" ? value.slice(0, limit || 200) : ""
   }
@@ -177,8 +186,9 @@ Panel {
         root.needsSetup = !!(station && station.needsSetup)
         if (root.needsSetup) root.station = null
       }
-      if (forecast && !forecast.error && Array.isArray(forecast.periods)) {
-        root.forecast = forecast
+      var periods = forecast && !forecast.error ? root.list(forecast.periods, 16) : null
+      if (periods) {
+        root.forecast = { place: root.str(forecast.place, 120), periods: periods }
         root.forecastError = ""
       } else {
         root.forecastError = forecast ? root.str(forecast.error) || "No forecast data" : "No forecast data"
@@ -229,7 +239,7 @@ Panel {
     script: root.fetchScript
     timeoutMs: 15000
     onDone: function(result, error) {
-      var places = result && Array.isArray(result.results) ? result.results.slice(0, 6) : []
+      var places = (result && root.list(result.results, 6)) || []
       root.locationResults = places
       if (!result) root.settingsMessage = "Location search failed (" + error + ")"
       else if (result.error) root.settingsMessage = root.str(result.error)
