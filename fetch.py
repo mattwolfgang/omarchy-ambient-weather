@@ -489,8 +489,14 @@ def read_clipboard(selection: str) -> dict:
 
     The panel's text fields paste through this instead of letting Qt read the
     clipboard itself, which has no size or time limit. wl-paste runs in its
-    own process group, killed when this returns."""
-    cmd = ["wl-paste", "--no-newline", "--type", "text"] + (["--primary"] if selection == "primary" else [])
+    own process group, killed when this returns (including on SIGTERM, see
+    main). It also runs under coreutils `timeout -s KILL`, which kills the
+    whole group on its own (wl-paste and the `cat` it forks to read the
+    transfer) shortly after the deadline, even if this process was killed
+    outright, so a clipboard owner that holds the transfer open can't leave
+    anything waiting behind."""
+    cmd = ["timeout", "--signal=KILL", str(PASTE_TIMEOUT + 1),
+           "wl-paste", "--no-newline", "--type", "text"] + (["--primary"] if selection == "primary" else [])
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
@@ -519,7 +525,10 @@ def read_clipboard(selection: str) -> dict:
                     break
         if error is None:
             try:
-                if proc.wait(timeout=max(0.05, deadline - time.monotonic())) != 0:
+                code = proc.wait(timeout=max(0.05, deadline - time.monotonic()))
+                if code in (126, 127):  # timeout couldn't run wl-paste
+                    error = "Couldn't read the clipboard; wl-paste (wl-clipboard) is needed"
+                elif code != 0:
                     error = "The clipboard has no text"
             except subprocess.TimeoutExpired:
                 error = "The clipboard didn't answer in time"
@@ -537,7 +546,15 @@ def read_clipboard(selection: str) -> dict:
 
 # ---------------------------------------------------------------- main
 
+def _on_term(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 def main() -> int:
+    # The panel stops a helper with SIGTERM (a cancelled paste, a deadline).
+    # Exit through Python so `finally` blocks run, e.g. read_clipboard's
+    # process-group kill, instead of dying at once.
+    signal.signal(signal.SIGTERM, _on_term)
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     mode = parser.add_mutually_exclusive_group()

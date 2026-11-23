@@ -11,6 +11,14 @@ import qs.Ui as Ui
 // instead, which reads at most 4 KiB within 2 seconds, and only that text is
 // inserted. Text dragged onto the field is discarded unread.
 //
+// Qt never sees this field as editable: readOnly stays true. An editable
+// TextInput re-reads the clipboard each time it changes, to update canPaste
+// (clipboard dataChanged -> q_canPasteChanged -> mimeData()->text()), with
+// the same unbounded read, whether or not the user pastes. Every Qt read is
+// skipped for a read-only field, so this component does the editing itself:
+// typed text, Backspace, Delete (with Ctrl for a word) and Cut. Qt still
+// handles cursor movement, selection, Copy, Select All and Enter (accepted).
+//
 // A reply is inserted only if nothing happened since the paste was asked
 // for: each request gets a number, and typing, moving the cursor, changing
 // the selection, or leaving the field moves the number on and stops the
@@ -29,6 +37,12 @@ Ui.TextField {
   readonly property bool pasteBusy: pasteHelper.waiting
 
   maximumLength: 256
+  // Never set this false; see above.
+  readOnly: true
+  // Qt shows no cursor in a read-only field.
+  cursorVisible: activeFocus && enabled
+  // Nor does it take focus on a click.
+  onPressed: forceActiveFocus()
 
   function invalidatePaste() {
     if (applyingPaste) return
@@ -38,7 +52,7 @@ Ui.TextField {
   }
 
   function requestPaste(primary) {
-    if (!enabled || readOnly || pasteBusy || helperScript === "") return
+    if (!enabled || pasteBusy || helperScript === "") return
     forceActiveFocus()
     pasteError = ""
     pasteStart = Math.min(selectionStart, selectionEnd)
@@ -59,20 +73,64 @@ Ui.TextField {
   function receivePaste(value, error) {
     var request = pendingRequest
     pendingRequest = -1
-    if (request < 0 || request !== pasteRequest || !activeFocus || !enabled || readOnly) return
+    if (request < 0 || request !== pasteRequest || !activeFocus || !enabled) return
     if (!value || value.ok !== true || typeof value.text !== "string") {
       failPaste(value && typeof value.error === "string" ? value.error.slice(0, 200)
         : (error === "Timed out" ? "The clipboard didn't answer in time" : "Couldn't paste the clipboard"))
       return
     }
-    var room = Math.max(0, maximumLength - (length - (pasteEnd - pasteStart)))
-    var incoming = value.text.slice(0, room)
     applyingPaste = true
-    remove(pasteStart, pasteEnd)
-    insert(pasteStart, incoming)
-    cursorPosition = pasteStart + incoming.length
+    replaceRange(pasteStart, pasteEnd, value.text)
     applyingPaste = false
     pasteRequest++
+  }
+
+  // Replaces text[start, end) with value, cut to fit maximumLength, and puts
+  // the cursor after it. insert() and remove() work on a read-only field.
+  function replaceRange(start, end, value) {
+    var room = Math.max(0, maximumLength - (length - (end - start)))
+    var incoming = String(value).slice(0, room)
+    remove(start, end)
+    insert(start, incoming)
+    cursorPosition = start + incoming.length
+  }
+
+  function hasSelection() { return selectionStart !== selectionEnd }
+
+  function deleteSelection() {
+    replaceRange(Math.min(selectionStart, selectionEnd), Math.max(selectionStart, selectionEnd), "")
+  }
+
+  // Where Ctrl+Backspace / Ctrl+Delete stop: across spaces, then a word.
+  function wordBefore(pos) {
+    var t = text.slice(0, pos)
+    return t.length - t.match(/\S*\s*$/)[0].length
+  }
+
+  function wordAfter(pos) {
+    return pos + text.slice(pos).match(/^\s*\S*/)[0].length
+  }
+
+  // One character before / after pos, keeping a surrogate pair (emoji) whole.
+  function charBefore(pos) {
+    var lo = text.charCodeAt(pos - 1), hi = text.charCodeAt(pos - 2)
+    return pos >= 2 && lo >= 0xDC00 && lo <= 0xDFFF && hi >= 0xD800 && hi <= 0xDBFF ? pos - 2 : pos - 1
+  }
+
+  function charAfter(pos) {
+    var hi = text.charCodeAt(pos), lo = text.charCodeAt(pos + 1)
+    return hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF ? pos + 2 : pos + 1
+  }
+
+  // Printable text only: no control characters.
+  function typeable(value) {
+    return value.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/.test(value)
+  }
+
+  function cutSelection() {
+    if (!hasSelection() || password) return
+    copy()
+    deleteSelection()
   }
 
   onTextEdited: invalidatePaste()
@@ -90,6 +148,26 @@ Ui.TextField {
         || (ctrl && event.key === Qt.Key_V) || (shift && event.key === Qt.Key_Insert)) {
       event.accepted = true
       root.requestPaste(false)
+      return
+    }
+    if (!root.enabled) return
+    var alt = (event.modifiers & (Qt.AltModifier | Qt.MetaModifier)) !== 0
+    var pos = root.cursorPosition
+    if (event.matches(StandardKey.Cut)) {
+      event.accepted = true
+      root.cutSelection()
+    } else if (event.key === Qt.Key_Backspace && !alt) {
+      event.accepted = true
+      if (root.hasSelection()) root.deleteSelection()
+      else if (pos > 0) root.replaceRange(ctrl ? root.wordBefore(pos) : root.charBefore(pos), pos, "")
+    } else if (event.key === Qt.Key_Delete && !alt && !shift) {
+      event.accepted = true
+      if (root.hasSelection()) root.deleteSelection()
+      else if (pos < root.length) root.replaceRange(pos, ctrl ? root.wordAfter(pos) : root.charAfter(pos), "")
+    } else if (!ctrl && !alt && root.typeable(event.text)) {
+      event.accepted = true
+      root.replaceRange(Math.min(root.selectionStart, root.selectionEnd),
+                        Math.max(root.selectionStart, root.selectionEnd), event.text)
     }
   }
 
@@ -121,9 +199,9 @@ Ui.TextField {
   Controls.ContextMenu.menu: menu
   Controls.Menu {
     id: menu
-    Controls.MenuItem { text: qsTr("Cut"); enabled: root.selectedText.length > 0 && !root.readOnly && !root.password; onTriggered: root.cut() }
+    Controls.MenuItem { text: qsTr("Cut"); enabled: root.selectedText.length > 0 && root.enabled && !root.password; onTriggered: root.cutSelection() }
     Controls.MenuItem { text: qsTr("Copy"); enabled: root.selectedText.length > 0 && !root.password; onTriggered: root.copy() }
-    Controls.MenuItem { text: qsTr("Paste"); enabled: !root.readOnly && !root.pasteBusy; onTriggered: root.requestPaste(false) }
+    Controls.MenuItem { text: qsTr("Paste"); enabled: root.enabled && !root.pasteBusy; onTriggered: root.requestPaste(false) }
     Controls.MenuItem { text: qsTr("Select all"); onTriggered: root.selectAll() }
   }
 
