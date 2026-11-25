@@ -21,6 +21,7 @@ length, so the JSON this prints is always small.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import ipaddress
 import json
 import math
@@ -109,36 +110,178 @@ class TooLarge(Exception):
     pass
 
 
-def _on_alarm(signum, frame):
-    raise TimedOut()
+class RequestFailed(Exception):
+    """A request that failed in the request child; carries the error's name."""
+
+
+HEADER_MAX = 64                  # bytes in the request child's status line
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects. None of the endpoints needs one, and urllib's own
+    handler reads each redirect's body with no size limit."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # urllib then raises HTTPError without reading the body
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _http_get(url: str, timeout: float, limit: int) -> bytes:
+    """The body of a GET, at most `limit` bytes. Runs in the request child."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with _OPENER.open(req, timeout=timeout) as resp:
+        length = (resp.headers.get("Content-Length") or "").strip(" \t")
+        if length.isdigit() and int(length) > limit:
+            raise TooLarge()
+        body = bytearray()
+        while True:
+            chunk = resp.read(min(65536, limit + 1 - len(body)))
+            if not chunk:
+                break
+            body += chunk
+            if len(body) > limit:
+                raise TooLarge()
+    if length.isdigit() and int(length) != len(body):
+        raise ConnectionError("incomplete body")
+    return bytes(body)
+
+
+def _request_child(read_fd: int, write_fd: int, url: str, timeout: float, limit: int) -> None:
+    """Body of the forked request child; never returns, whatever happens.
+
+    It leaves the panel's stdin/stdout/stderr for /dev/null, so it can't
+    hold the reply stream open, and its interval timer keeps SIGALRM's
+    default action, so the kernel ends it at the deadline even inside a
+    native call (a DNS lookup) that no Python handler could interrupt."""
+    status = 1
+    try:
+        os.close(read_fd)
+        os.setpgid(0, 0)
+        # Above fd 2, so pointing stdin/stdout/stderr at /dev/null can't replace it.
+        write_fd = fcntl.fcntl(write_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGALRM})
+        try:
+            body = _http_get(url, timeout, limit)
+            reply = b"ok %d\n" % len(body) + body
+        except urllib.error.HTTPError as exc:
+            reply = b"http %d\n" % exc.code
+        except TooLarge:
+            reply = b"large\n"
+        except Exception as exc:
+            reply = b"failed " + type(exc).__name__.encode("ascii", "replace")[:40] + b"\n"
+        view = memoryview(reply)
+        while view:
+            view = view[os.write(write_fd, view):]
+        status = 0
+    finally:
+        os._exit(status)
+
+
+def _kill_and_reap(pid: int, grace: float = 1.0) -> int:
+    """SIGKILL the request child's group and reap it; its wait status.
+
+    The child stays unreaped (its pid reserved) until this returns, since
+    main keeps SIGCHLD at its default. A child stuck in uninterruptible
+    kernel I/O is given `grace` seconds and then left to the kernel: it
+    dies once the I/O ends, and this never waits without a bound."""
+    for kill in (os.killpg, os.kill):
+        try:
+            kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace
+    while True:
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return 0
+        if done:
+            return status
+        if time.monotonic() >= deadline:
+            return 0
+        time.sleep(0.01)
 
 
 def get_json(url: str, timeout: float = 10.0, limit: int = HTTP_LIMIT):
     """GET url as JSON within an absolute deadline and a body size limit.
 
-    The socket timeout only bounds each read, so an interval timer raises
-    TimedOut once `timeout` seconds have passed in total. (A DNS lookup can
-    outlast it; the panel kills this script at its own deadline as well.)"""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-    previous = signal.signal(signal.SIGALRM, _on_alarm)
-    signal.setitimer(signal.ITIMER_REAL, timeout)
+    The request runs in a forked child in its own process group, so nothing
+    it does can outlast the deadline: the child's own timer kills it (see
+    _request_child), and this process kills its group on return, on the
+    deadline, and on SIGTERM (which main turns into SystemExit). This side
+    only waits in select(), where Python signal handlers always run.
+
+    SIGTERM stays blocked from before the fork until the cleanup below is
+    armed, and again while it runs, so a cancel can't land in between and
+    leave the child behind."""
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    read_fd = write_fd = pid = -1
+    reply = bytearray()
+    wait_status = 0
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            length = resp.headers.get("Content-Length", "")
-            if length.isdigit() and int(length) > limit:
-                raise TooLarge()
-            body = bytearray()
+        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            _request_child(read_fd, write_fd, url, timeout, limit)
+        os.close(write_fd)
+        write_fd = -1
+        try:
+            os.setpgid(pid, pid)
+        except OSError:
+            pass  # the child already did it, or has already exited
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
+        deadline = time.monotonic() + timeout + 0.5
+        with selectors.DefaultSelector() as sel:
+            sel.register(read_fd, selectors.EVENT_READ)
             while True:
-                chunk = resp.read(min(65536, limit + 1 - len(body)))
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimedOut()
+                if not sel.select(left):
+                    continue
+                chunk = os.read(read_fd, 65536)
                 if not chunk:
                     break
-                body += chunk
-                if len(body) > limit:
+                reply += chunk
+                if len(reply) > limit + HEADER_MAX:
                     raise TooLarge()
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-    return json.loads(body)
+        # Nested so a SIGTERM landing just before the block still runs cleanup.
+        try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        finally:
+            try:
+                if pid > 0:
+                    wait_status = _kill_and_reap(pid)
+            finally:
+                for fd in (read_fd, write_fd):
+                    if fd >= 0:
+                        os.close(fd)
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
+    status, newline, body = bytes(reply).partition(b"\n")
+    if not newline:  # the child died before answering
+        if os.WIFSIGNALED(wait_status) and os.WTERMSIG(wait_status) == signal.SIGALRM:
+            raise TimedOut()
+        raise RequestFailed("")
+    if status.startswith(b"ok ") and status[3:].isdigit():
+        if int(status[3:]) != len(body):  # cut off mid-write by its deadline
+            raise TimedOut()
+        return json.loads(body)
+    if status.startswith(b"http ") and status[5:].isdigit():
+        raise urllib.error.HTTPError(url, int(status[5:]), "HTTP error", None, None)
+    if status == b"large":
+        raise TooLarge()
+    raise RequestFailed(text(status[7:].decode("ascii", "replace"), 40) if status.startswith(b"failed ") else "")
 
 
 def failure(exc: Exception) -> str:
@@ -146,6 +289,8 @@ def failure(exc: Exception) -> str:
         return "timed out"
     if isinstance(exc, TooLarge):
         return "reply too large"
+    if isinstance(exc, RequestFailed):
+        return str(exc) or "failed"
     return type(exc).__name__
 
 
@@ -555,6 +700,9 @@ def main() -> int:
     # Exit through Python so `finally` blocks run, e.g. read_clipboard's
     # process-group kill, instead of dying at once.
     signal.signal(signal.SIGTERM, _on_term)
+    # Keep request children waitable (an inherited SIG_IGN would have the
+    # kernel reap them, and free their pids, behind get_json's back).
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     mode = parser.add_mutually_exclusive_group()

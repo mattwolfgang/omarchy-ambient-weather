@@ -54,7 +54,8 @@ The refresh interval (default 5 minutes) is a bar setting:
   only, which covers a personal desktop widget like this one.
 - Pasting into the settings fields reads at most 4 KiB of clipboard text within 2 seconds, through
   `wl-paste` (wl-clipboard, included with Omarchy). Every network request, file read and result has a
-  size and time limit, and the panel stops any helper that runs past its deadline.
+  size and time limit. Each request runs in a child process that is killed at its deadline, DNS
+  lookup included, and the panel stops any helper that runs past its own.
 
 ## Remove
 
