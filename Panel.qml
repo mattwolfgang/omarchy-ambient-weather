@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -35,14 +36,18 @@ Panel {
 
   // Bar label: forecast condition glyph plus the station's outdoor temp
   // (falling back to the forecast temp when the station is unavailable).
-  readonly property string label: {
+  readonly property string barTemp: {
     var t = station && station.tempF !== null ? station.tempF : (periods.length > 0 ? periods[0].temp : null)
-    if (t === null || t === undefined) return currentIcon !== "" ? currentIcon : (needsSetup ? "\uf013" : "")
-    return currentIcon + "  " + Math.round(t) + "°"
+    return (t === null || t === undefined) ? "" : Math.round(t) + "°"
+  }
+  readonly property string barIcon: currentIcon !== "" ? currentIcon : (barTemp === "" && needsSetup ? "\uf013" : "")
+  readonly property string label: {
+    if (barTemp === "") return barIcon
+    return barIcon !== "" ? (barIcon + "  " + barTemp) : barTemp
   }
 
-  readonly property color dim: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.5)
-  readonly property color fg: root.bar ? root.bar.foreground : Color.foreground
+  readonly property color dim: Qt.darker(root.bar ? root.bar.foreground : Commons.Color.foreground, 1.5)
+  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
 
   // ---- Settings view state.
@@ -722,7 +727,7 @@ Panel {
               Caption {
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.settingsMessage
-                color: root.settingsError ? (root.bar && root.bar.urgent ? root.bar.urgent : Color.foreground) : root.dim
+                color: root.settingsError ? (root.bar && root.bar.urgent ? root.bar.urgent : Commons.Color.foreground) : root.dim
                 font.letterSpacing: 0
               }
             }
