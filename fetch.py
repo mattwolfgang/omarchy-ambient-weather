@@ -7,9 +7,10 @@ settings view (--save-config), is gitignored, and is created owner-only.
 The forecast comes from the National Weather Service, which needs no key.
 
 Usage:
-  fetch.py [--config PATH]                   fetch station + forecast
+  fetch.py [--config PATH] [--layout PATH]   fetch station + forecast
   fetch.py --show-config                     non-secret config summary
   fetch.py --save-config < settings.json     merge settings (one JSON line)
+  fetch.py --save-layout < layout.json       save dashboard layout & sensor names
   fetch.py --geocode QUERY                   place search for the settings view
   fetch.py --paste clipboard|primary         bounded clipboard read for the settings view
 
@@ -40,6 +41,8 @@ from pathlib import Path
 
 PLUGIN_ID = "io.github.mattwolfgang.ambient-weather"
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "config.json"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / PLUGIN_ID
+DEFAULT_LAYOUT = STATE_DIR / "layout.json"
 # Omarchy's shared weather location (set from the built-in weather panel).
 OMARCHY_LOCATION = Path.home() / ".local" / "state" / "omarchy" / "settings" / "weather.json"
 
@@ -54,18 +57,32 @@ SECRET_KEYS = ("apiKey", "applicationKey")
 MAC_RE = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
 CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f]+")
 
+# Built-in sensor tile IDs that can appear in sensorLayout. Extra console
+# channels use "extra:1".."extra:10".
+BUILTIN_SENSOR_IDS = (
+    "feelsLike", "humidity", "dewPoint",
+    "wind", "gust", "pressure",
+    "rainDaily", "uv", "solar", "indoor",
+    "rainRate", "rainEvent", "rainWeekly", "rainMonthly", "rainYearly",
+    "maxDailyGust", "windAvg10m", "baromAbs",
+    "indoorFeelsLike", "indoorDewPoint",
+    "pm25", "pm25In", "co2", "lightningDay",
+)
+VALID_SENSOR_IDS = frozenset(BUILTIN_SENSOR_IDS) | frozenset(f"extra:{n}" for n in range(1, 11))
+
 # Size, time and length limits.
 HTTP_LIMIT = 2 * 1024 * 1024     # bytes in one HTTP response body
-FILE_LIMIT = 64 * 1024           # bytes in config.json, the cache, Omarchy's location file
+FILE_LIMIT = 64 * 1024           # bytes in config.json, layout.json, the cache, Omarchy's location file
 STDIN_LIMIT = 16 * 1024          # bytes of settings on stdin
 OUTPUT_LIMIT = 256 * 1024        # bytes of JSON printed for the panel
 PASTE_LIMIT = 4096               # bytes read from the clipboard
 PASTE_TIMEOUT = 2.0              # seconds to wait for the clipboard
 MAX_DEVICES = 50                 # Ambient stations looked at
-MAX_PERIODS = 8                  # forecast periods shown
+MAX_PERIODS = 14                 # forecast periods shown (NWS returns a week)
 MAX_PLACES = 6                   # place search results
 KEY_MAX = 256                    # characters in an Ambient key
 TEXT_MAX = 200                   # characters in any other string
+SENSOR_NAME_MAX = 40             # characters in one extra-sensor label
 NWS_HOST = "api.weather.gov"
 
 # Nerd-font weather glyphs, matching the built-in omarchy.weather widget.
@@ -343,6 +360,92 @@ def read_json_file(path: Path, limit: int = FILE_LIMIT) -> dict:
 
 # ---------------------------------------------------------------- config
 
+def parse_sensor_names(raw, *, strict: bool = True) -> dict[str, str]:
+    """Validate a JSON object {"1": "Greenhouse", ...} for multi-channel sensors 1..10."""
+    labels: dict[str, str] = {}
+    if raw is None:
+        return labels
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("sensorNames must be a JSON object")
+        return labels
+    for ch, raw_name in raw.items():
+        ch_s = str(ch).strip()
+        if not ch_s.isdigit():
+            if strict:
+                raise ValueError("Multi-channel sensor numbers run from 1 to 10")
+            continue
+        number = int(ch_s)
+        if not 1 <= number <= 10:
+            if strict:
+                raise ValueError("Multi-channel sensor numbers run from 1 to 10")
+            continue
+        name = re.sub(r"\s+", " ", text(raw_name, SENSOR_NAME_MAX)).strip()[:SENSOR_NAME_MAX]
+        if name and name != f"Sensor {number}":
+            labels[str(number)] = name
+    return labels
+
+
+def parse_sensor_layout(raw, *, strict: bool = True) -> list[str]:
+    """Parse an ordered list of sensor IDs, deduplicating while preserving order."""
+    if not isinstance(raw, list):
+        if strict:
+            raise ValueError("Sensor layout must be a list of sensor IDs")
+        return []
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for entry in raw[:len(VALID_SENSOR_IDS) * 2]:
+        if not isinstance(entry, str):
+            continue
+        sid = entry.strip()
+        if sid in VALID_SENSOR_IDS and sid not in seen:
+            seen.add(sid)
+            ordered.append(sid)
+    return ordered
+
+
+def write_json_file(path: Path, data: dict) -> None:
+    """Atomically write a JSON file, readable only by its owner."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def load_layout(layout_path: Path) -> dict:
+    """Load sensor layout and custom names from XDG state (~/.local/state/...).
+
+    Stored outside ~/.config/omarchy/plugins/ so saving layout edits never
+    triggers Omarchy's plugin hot-reload watcher.
+    """
+    data = read_json_file(layout_path)
+    raw_layout = data.get("sensorLayout")
+    sensor_layout = parse_sensor_layout(raw_layout, strict=False) if isinstance(raw_layout, list) else None
+    sensor_names = parse_sensor_names(data.get("sensorNames"), strict=False)
+    return {"sensorLayout": sensor_layout, "sensorNames": sensor_names}
+
+
+def save_layout(layout_path: Path, incoming: dict) -> dict:
+    current = load_layout(layout_path)
+    if "sensorLayout" in incoming:
+        raw_layout = incoming.get("sensorLayout")
+        current["sensorLayout"] = None if raw_layout is None else parse_sensor_layout(raw_layout, strict=True)
+    if "sensorNames" in incoming:
+        current["sensorNames"] = parse_sensor_names(incoming.get("sensorNames"), strict=True)
+
+    stored: dict = {}
+    if current["sensorLayout"] is not None:
+        stored["sensorLayout"] = current["sensorLayout"]
+    if current["sensorNames"]:
+        stored["sensorNames"] = current["sensorNames"]
+    write_json_file(layout_path, stored)
+    return {"ok": True, "message": "Saved", "layout": current}
+
+
 def load_config(path: Path) -> dict:
     data = read_json_file(path)
     config = {}
@@ -361,13 +464,7 @@ def load_config(path: Path) -> dict:
 
 def write_config(path: Path, config: dict) -> None:
     """Atomically write config.json, readable only by its owner."""
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(config, fh, indent=2)
-        fh.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    write_json_file(path, config)
 
 
 def config_summary(config: dict) -> dict:
@@ -411,7 +508,9 @@ def save_config(path: Path, incoming: dict) -> dict:
     config = load_config(path)
     notes = []
 
-    for key in SECRET_KEYS:  # blank means "keep the saved key"
+    for key in SECRET_KEYS:  # blank or omitted means "keep the saved key"
+        if key not in incoming:
+            continue
         value = str(incoming.get(key) or "").strip()
         if value:
             if len(value) > KEY_MAX or not re.fullmatch(r"[\x21-\x7e]+", value):
@@ -419,13 +518,15 @@ def save_config(path: Path, incoming: dict) -> dict:
             config[key] = value
 
     for key, normalize in (("deviceMac", normalize_mac), ("stationIp", normalize_host)):
+        if key not in incoming:
+            continue
         value = str(incoming.get(key) or "").strip()[:TEXT_MAX]
         if value:
             config[key] = normalize(value)
         else:
             config.pop(key, None)
 
-    if config.get("stationIp") and not config.get("deviceMac"):
+    if ("stationIp" in incoming or "deviceMac" in incoming) and config.get("stationIp") and not config.get("deviceMac"):
         mac = station_mac_from_ip(config["stationIp"])
         if mac:
             config["deviceMac"] = mac
@@ -433,25 +534,26 @@ def save_config(path: Path, incoming: dict) -> dict:
         else:
             notes.append(f"Couldn't read a MAC from {config['stationIp']}; using the first station on the account")
 
-    lat = str(incoming.get("latitude") or "").strip()[:64]
-    lon = str(incoming.get("longitude") or "").strip()[:64]
-    if lat or lon:
-        try:
-            lat_f, lon_f = float(lat), float(lon)
-        except (ValueError, OverflowError):
-            raise ValueError("Latitude and longitude must both be numbers")
-        if not (-90 <= lat_f <= 90 and -180 <= lon_f <= 180):
-            raise ValueError("Latitude must be -90…90 and longitude -180…180")
-        config["latitude"], config["longitude"] = round(lat_f, 4), round(lon_f, 4)
-    else:
-        config.pop("latitude", None)
-        config.pop("longitude", None)
+    if "latitude" in incoming or "longitude" in incoming or "locationName" in incoming:
+        lat = str(incoming.get("latitude") or "").strip()[:64]
+        lon = str(incoming.get("longitude") or "").strip()[:64]
+        if lat or lon:
+            try:
+                lat_f, lon_f = float(lat), float(lon)
+            except (ValueError, OverflowError):
+                raise ValueError("Latitude and longitude must both be numbers")
+            if not (-90 <= lat_f <= 90 and -180 <= lon_f <= 180):
+                raise ValueError("Latitude must be -90…90 and longitude -180…180")
+            config["latitude"], config["longitude"] = round(lat_f, 4), round(lon_f, 4)
+        else:
+            config.pop("latitude", None)
+            config.pop("longitude", None)
 
-    name = text(incoming.get("locationName"))
-    if name and "latitude" in config:
-        config["locationName"] = name
-    else:
-        config.pop("locationName", None)
+        name = text(incoming.get("locationName"))
+        if name and "latitude" in config:
+            config["locationName"] = name
+        else:
+            config.pop("locationName", None)
 
     write_config(path, config)
     return {"ok": True, "message": "; ".join(notes) or "Saved", "config": config_summary(config)}
@@ -459,7 +561,7 @@ def save_config(path: Path, incoming: dict) -> dict:
 
 # ---------------------------------------------------------------- station
 
-def fetch_station(config: dict) -> tuple[dict, tuple[float, float] | None]:
+def fetch_station(config: dict, layout: dict | None = None) -> tuple[dict, tuple[float, float] | None]:
     """Return (station readings, station coordinates if Ambient knows them)."""
     api_key = config.get("apiKey", "")
     app_key = config.get("applicationKey", "")
@@ -501,14 +603,55 @@ def fetch_station(config: dict) -> tuple[dict, tuple[float, float] | None]:
         "windMph": num(data.get("windspeedmph")),
         "gustMph": num(data.get("windgustmph")),
         "windDir": num(data.get("winddir")),
+        "maxDailyGustMph": num(data.get("maxdailygust")),
+        "windAvg10mMph": num(data.get("windspdmph_avg10m")),
+        "windDirAvg10m": num(data.get("winddir_avg10m")),
         "pressureInHg": num(data.get("baromrelin")),
+        "baromAbsInHg": num(data.get("baromabsin")),
         "rainDailyIn": num(data.get("dailyrainin")),
         "rainRateInHr": num(data.get("hourlyrainin")),
+        "rainEventIn": num(data.get("eventrainin")),
+        "rainWeeklyIn": num(data.get("weeklyrainin")),
+        "rainMonthlyIn": num(data.get("monthlyrainin")),
+        "rainYearlyIn": num(data.get("yearlyrainin")),
         "uv": num(data.get("uv")),
         "solarWm2": num(data.get("solarradiation")),
         "indoorTempF": num(data.get("tempinf")),
         "indoorHumidity": num(data.get("humidityin")),
+        "indoorFeelsLikeF": num(data.get("feelsLikein")),
+        "indoorDewPointF": num(data.get("dewPointin")),
+        "pm25": num(data.get("pm25")),
+        "pm25In": num(data.get("pm25_in")),
+        "co2": num(data.get("co2")),
+        "lightningDay": num(data.get("lightning_day")),
     }
+
+    # Extra console channels (temp1f..temp10f, humidity1..humidity10). Emit
+    # every channel that is currently reporting, has a custom name, or is
+    # referenced in sensorLayout so offline probes stay visible as "—".
+    layout = layout or {}
+    raw_names = layout.get("sensorNames") or {}
+    labels = {int(k): v for k, v in raw_names.items() if str(k).isdigit()}
+    layout_extras = {
+        int(sid.split(":", 1)[1])
+        for sid in (layout.get("sensorLayout") or [])
+        if isinstance(sid, str) and sid.startswith("extra:") and sid.split(":", 1)[1].isdigit()
+    }
+    reporting = {
+        n for n in range(1, 11)
+        if num(data.get(f"temp{n}f")) is not None or num(data.get(f"humidity{n}")) is not None
+    }
+    ordered_channels = sorted(reporting | set(labels) | layout_extras)
+    station["extras"] = [
+        {
+            "channel": n,
+            "label": labels.get(n) or f"Sensor {n}",
+            "tempF": num(data.get(f"temp{n}f")),
+            "humidity": num(data.get(f"humidity{n}")),
+            "reporting": n in reporting,
+        }
+        for n in ordered_channels
+    ]
     return station, ((lat, lon) if lat is not None and lon is not None else None)
 
 
@@ -705,28 +848,39 @@ def main() -> int:
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
+    parser.add_argument("--layout", default=str(DEFAULT_LAYOUT))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--show-config", action="store_true")
     mode.add_argument("--save-config", action="store_true")
+    mode.add_argument("--save-layout", action="store_true")
     mode.add_argument("--geocode", metavar="QUERY")
     mode.add_argument("--paste", choices=("clipboard", "primary"))
     args = parser.parse_args()
     config_path = Path(os.path.expanduser(args.config))
+    layout_path = Path(os.path.expanduser(args.layout))
+
+    def read_json_stdin(label: str) -> dict:
+        line = sys.stdin.readline(STDIN_LIMIT + 1)
+        if len(line) > STDIN_LIMIT:
+            raise ValueError(f"{label} is too long")
+        try:
+            incoming = json.loads(line or "{}")
+        except RecursionError:
+            raise ValueError(f"{label} must be a JSON object")
+        if not isinstance(incoming, dict):
+            raise ValueError(f"{label} must be a JSON object")
+        return incoming
 
     if args.show_config:
         out = {"config": config_summary(load_config(config_path))}
     elif args.save_config:
         try:
-            line = sys.stdin.readline(STDIN_LIMIT + 1)
-            if len(line) > STDIN_LIMIT:
-                raise ValueError("Settings are too long")
-            try:
-                incoming = json.loads(line or "{}")
-            except RecursionError:
-                raise ValueError("Settings must be a JSON object")
-            if not isinstance(incoming, dict):
-                raise ValueError("Settings must be a JSON object")
-            out = save_config(config_path, incoming)
+            out = save_config(config_path, read_json_stdin("Settings"))
+        except (ValueError, OSError) as exc:
+            out = {"ok": False, "message": str(exc)}
+    elif args.save_layout:
+        try:
+            out = save_layout(layout_path, read_json_stdin("Layout"))
         except (ValueError, OSError) as exc:
             out = {"ok": False, "message": str(exc)}
     elif args.geocode is not None:
@@ -735,10 +889,12 @@ def main() -> int:
         out = read_clipboard(args.paste)
     else:
         config = load_config(config_path)
-        station, station_coords = fetch_station(config)
+        layout = load_layout(layout_path)
+        station, station_coords = fetch_station(config, layout)
         out = {
             "station": station,
             "forecast": fetch_forecast(resolve_location(config, station_coords)),
+            "layout": layout,
             "fetchedAt": int(time.time()),
         }
     encoded = json.dumps(out, ensure_ascii=False, allow_nan=False)
