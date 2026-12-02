@@ -39,10 +39,17 @@ Ui.TextField {
   maximumLength: 256
   // Never set this false; see above.
   readOnly: true
-  // Qt shows no cursor in a read-only field.
-  cursorVisible: activeFocus && enabled
+  // Qt suppresses or clears the native caret on readOnly fields in Qt 6.12,
+  // so draw our own caret directly from cursorRectangle below.
+  cursorVisible: false
   // Nor does it take focus on a click.
   onPressed: forceActiveFocus()
+
+  property bool caretOn: true
+  function resetCaretBlink() {
+    caretOn = true
+    if (activeFocus && enabled) caretTimer.restart()
+  }
 
   function invalidatePaste() {
     if (applyingPaste) return
@@ -133,12 +140,16 @@ Ui.TextField {
     deleteSelection()
   }
 
-  onTextEdited: invalidatePaste()
-  onCursorPositionChanged: invalidatePaste()
-  onSelectionStartChanged: invalidatePaste()
-  onSelectionEndChanged: invalidatePaste()
-  onActiveFocusChanged: if (!activeFocus) invalidatePaste()
-  onEnabledChanged: invalidatePaste()
+  onTextEdited: { invalidatePaste(); resetCaretBlink() }
+  onTextChanged: resetCaretBlink()
+  onCursorPositionChanged: { invalidatePaste(); resetCaretBlink() }
+  onSelectionStartChanged: { invalidatePaste(); resetCaretBlink() }
+  onSelectionEndChanged: { invalidatePaste(); resetCaretBlink() }
+  onActiveFocusChanged: {
+    if (!activeFocus) invalidatePaste()
+    resetCaretBlink()
+  }
+  onEnabledChanged: { invalidatePaste(); resetCaretBlink() }
 
   Keys.priority: Keys.BeforeItem
   Keys.onPressed: function(event) {
@@ -212,6 +223,27 @@ Ui.TextField {
     timeoutMs: 4000
     replyLimit: 64 * 1024
     onDone: function(data, error) { root.receivePaste(data, error) }
+  }
+
+  // Explicit blinking caret for readOnly fields, anchored to Qt's exact
+  // cursorRectangle (which already accounts for padding and text scrolling).
+  Rectangle {
+    id: caret
+    z: 2
+    visible: root.activeFocus && root.enabled && root.caretOn && !root.hasSelection()
+    x: Math.round(root.cursorRectangle.x)
+    y: Math.round(root.cursorRectangle.y + 1)
+    width: 1.5
+    height: Math.max(10, Math.round(root.cursorRectangle.height - 2))
+    color: root.foreground
+  }
+
+  Timer {
+    id: caretTimer
+    interval: 530
+    repeat: true
+    running: root.activeFocus && root.enabled && !root.hasSelection()
+    onTriggered: root.caretOn = !root.caretOn
   }
 
   Timer {
