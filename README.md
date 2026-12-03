@@ -25,6 +25,7 @@ Everything is entered in the panel's settings view (the gear icon, top right):
 | Station MAC | Optional. Picks a station when your account has more than one. Otherwise the first station is used. |
 | Station IP | Optional. If you leave the MAC blank, the plugin reads the MAC from your console's local web interface when you save. This works with consoles running AMBWeatherPro firmware, such as the WS-2902. |
 | Forecast location | Optional. Search for a city and pick a result, or type a latitude and longitude. |
+| Dashboard layout | Optional. Click **Edit Layout and Sensors** to rearrange or hide station readings by drag and drop, add extra station metrics or multi-channel sensors (channels 1–10), and rename multi-channel sensors. |
 
 If you don't set a location, the forecast uses Omarchy's weather location (the one
 set in the built-in weather panel), or else the coordinates saved on your Ambient
@@ -33,6 +34,10 @@ station.
 Settings are saved to `config.json` in the plugin folder, with permissions that let only
 you read it. The file is gitignored, so `omarchy plugin update` never touches it.
 `config.example.json` shows its format if you'd rather edit it by hand.
+
+Custom dashboard layouts and multi-channel sensor names are saved separately to
+`~/.local/state/io.github.mattwolfgang.ambient-weather/layout.json` so layout edits apply
+immediately without reloading the shell.
 
 The refresh interval (default 5 minutes) is a bar setting:
 `omarchy bar set io.github.mattwolfgang.ambient-weather refreshMinutes 10`.
@@ -64,7 +69,8 @@ omarchy plugin remove io.github.mattwolfgang.ambient-weather
 ```
 
 This deletes the plugin folder and your saved `config.json` along with it. The
-forecast cache in `~/.cache/io.github.mattwolfgang.ambient-weather` can also be deleted.
+forecast cache in `~/.cache/io.github.mattwolfgang.ambient-weather` and saved sensor
+layout in `~/.local/state/io.github.mattwolfgang.ambient-weather` can also be deleted.
 
 ## License
 
