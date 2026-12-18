@@ -17,8 +17,8 @@ Panel {
   property var hostWidget: null
   readonly property var barIdentity: hostWidget || root
 
-  // Keys, station, location and sensor layout live in config.json (see
-  // fetch.py); only the refresh interval is a shell.json setting.
+  // Keys, station and location live in config.json; sensor layout lives in
+  // layout.json (see fetch.py). Only the refresh interval is a shell.json setting.
   readonly property int refreshMinutes: Math.max(2, parseInt(setting("refreshMinutes", 5), 10) || 5)
   readonly property string fetchScript: String(Qt.resolvedUrl("fetch.py")).replace(/^file:\/\//, "")
 
@@ -63,6 +63,8 @@ Panel {
   // savedLayout === null means "unset: use the upstream default layout".
   property var savedLayout: null
   property var savedSensorNames: ({})
+  property int layoutRevision: 0
+  property int fetchLayoutRevision: 0
 
   property bool editingLayout: false
   property var draftLayout: []
@@ -162,6 +164,7 @@ Panel {
 
   function refresh() {
     if (fetchHelper.waiting) return
+    fetchLayoutRevision = layoutRevision
     loading = fetchHelper.run([], "")
   }
 
@@ -329,7 +332,7 @@ Panel {
       var extra = root.extraFor(ch)
       var names = root.editingLayout ? root.draftNames : root.savedSensorNames
       var customName = names && names[String(ch)] ? names[String(ch)] : ""
-      var label = customName || (extra && extra.label ? str(extra.label, 40) : ("Sensor " + ch))
+      var label = customName || ("Sensor " + ch)
       var reporting = extra ? !!extra.reporting : false
       return {
         id: id,
@@ -392,9 +395,9 @@ Panel {
       case "indoorDewPoint":
         return { id: id, title: "IN DEW PT", value: s ? fmt(s.indoorDewPointF, 0, "°") : "—", renameable: false, channel: 0, reporting: !!(s && hasNum(s.indoorDewPointF)), available: !!(s && hasNum(s.indoorDewPointF)) }
       case "pm25":
-        return { id: id, title: "PM2.5", value: s ? fmt(s.pm25, 1, " µg") : "—", renameable: false, channel: 0, reporting: !!(s && hasNum(s.pm25)), available: !!(s && hasNum(s.pm25)) }
+        return { id: id, title: "PM2.5", value: s ? fmt(s.pm25, 1, " µg/m³") : "—", renameable: false, channel: 0, reporting: !!(s && hasNum(s.pm25)), available: !!(s && hasNum(s.pm25)) }
       case "pm25In":
-        return { id: id, title: "IN PM2.5", value: s ? fmt(s.pm25In, 1, " µg") : "—", renameable: false, channel: 0, reporting: !!(s && hasNum(s.pm25In)), available: !!(s && hasNum(s.pm25In)) }
+        return { id: id, title: "IN PM2.5", value: s ? fmt(s.pm25In, 1, " µg/m³") : "—", renameable: false, channel: 0, reporting: !!(s && hasNum(s.pm25In)), available: !!(s && hasNum(s.pm25In)) }
       case "co2":
         return { id: id, title: "CO2", value: s ? fmt(s.co2, 0, " ppm") : "—", renameable: false, channel: 0, reporting: !!(s && hasNum(s.co2)), available: !!(s && hasNum(s.co2)) }
       case "lightningDay":
@@ -554,7 +557,7 @@ Panel {
         root.stationError = root.forecastError = "Fetch failed (" + error + ")"
         return
       }
-      if (data.layout && typeof data.layout === "object") {
+      if (root.fetchLayoutRevision === root.layoutRevision && data.layout && typeof data.layout === "object") {
         root.applyLayoutConfig(data.layout)
       }
       var station = data.station && typeof data.station === "object" ? data.station : null
@@ -624,6 +627,7 @@ Panel {
     timeoutMs: 10000
     onDone: function(result, error) {
       if (result && result.ok) {
+        root.layoutRevision++
         if (result.layout && typeof result.layout === "object") {
           root.applyLayoutConfig(result.layout)
         }
@@ -835,6 +839,7 @@ Panel {
     Text {
       id: titleMeasure
       visible: false
+      textFormat: Text.PlainText
       text: cell.info.title.toUpperCase()
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
@@ -1543,6 +1548,7 @@ Panel {
             Text {
               id: renameMeasure
               visible: false
+              textFormat: Text.PlainText
               text: renameInput.text.toUpperCase()
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall

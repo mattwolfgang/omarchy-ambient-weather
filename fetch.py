@@ -33,6 +33,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -41,7 +42,8 @@ from pathlib import Path
 
 PLUGIN_ID = "io.github.mattwolfgang.ambient-weather"
 DEFAULT_CONFIG = Path(__file__).resolve().parent / "config.json"
-STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / PLUGIN_ID
+_xdg_state = os.environ.get("XDG_STATE_HOME", "")
+STATE_DIR = (Path(_xdg_state) if _xdg_state and Path(_xdg_state).is_absolute() else Path.home() / ".local" / "state") / PLUGIN_ID
 DEFAULT_LAYOUT = STATE_DIR / "layout.json"
 # Omarchy's shared weather location (set from the built-in weather panel).
 OMARCHY_LOCATION = Path.home() / ".local" / "state" / "omarchy" / "settings" / "weather.json"
@@ -68,7 +70,8 @@ BUILTIN_SENSOR_IDS = (
     "indoorFeelsLike", "indoorDewPoint",
     "pm25", "pm25In", "co2", "lightningDay",
 )
-VALID_SENSOR_IDS = frozenset(BUILTIN_SENSOR_IDS) | frozenset(f"extra:{n}" for n in range(1, 11))
+VALID_CHANNELS = frozenset(str(n) for n in range(1, 11))
+VALID_SENSOR_IDS = frozenset(BUILTIN_SENSOR_IDS) | frozenset(f"extra:{ch}" for ch in VALID_CHANNELS)
 
 # Size, time and length limits.
 HTTP_LIMIT = 2 * 1024 * 1024     # bytes in one HTTP response body
@@ -370,19 +373,14 @@ def parse_sensor_names(raw, *, strict: bool = True) -> dict[str, str]:
             raise ValueError("sensorNames must be a JSON object")
         return labels
     for ch, raw_name in raw.items():
-        ch_s = str(ch).strip()
-        if not ch_s.isdigit():
-            if strict:
-                raise ValueError("Multi-channel sensor numbers run from 1 to 10")
-            continue
-        number = int(ch_s)
-        if not 1 <= number <= 10:
+        ch_s = ch.strip() if isinstance(ch, str) else str(ch).strip()
+        if ch_s not in VALID_CHANNELS:
             if strict:
                 raise ValueError("Multi-channel sensor numbers run from 1 to 10")
             continue
         name = re.sub(r"\s+", " ", text(raw_name, SENSOR_NAME_MAX)).strip()[:SENSOR_NAME_MAX]
-        if name and name != f"Sensor {number}":
-            labels[str(number)] = name
+        if name and name != f"Sensor {ch_s}":
+            labels[ch_s] = name
     return labels
 
 
@@ -407,13 +405,19 @@ def parse_sensor_layout(raw, *, strict: bool = True) -> list[str]:
 def write_json_file(path: Path, data: dict) -> None:
     """Atomically write a JSON file, readable only by its owner."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            json.dump(data, fh, indent=2, ensure_ascii=True)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def load_layout(layout_path: Path) -> dict:
@@ -631,11 +635,11 @@ def fetch_station(config: dict, layout: dict | None = None) -> tuple[dict, tuple
     # referenced in sensorLayout so offline probes stay visible as "—".
     layout = layout or {}
     raw_names = layout.get("sensorNames") or {}
-    labels = {int(k): v for k, v in raw_names.items() if str(k).isdigit()}
+    labels = {int(k): v for k, v in raw_names.items() if isinstance(k, str) and k in VALID_CHANNELS}
     layout_extras = {
         int(sid.split(":", 1)[1])
         for sid in (layout.get("sensorLayout") or [])
-        if isinstance(sid, str) and sid.startswith("extra:") and sid.split(":", 1)[1].isdigit()
+        if isinstance(sid, str) and sid.startswith("extra:") and sid.split(":", 1)[1] in VALID_CHANNELS
     }
     reporting = {
         n for n in range(1, 11)
@@ -897,7 +901,7 @@ def main() -> int:
             "layout": layout,
             "fetchedAt": int(time.time()),
         }
-    encoded = json.dumps(out, ensure_ascii=False, allow_nan=False)
+    encoded = json.dumps(out, ensure_ascii=True, allow_nan=False)
     if len(encoded.encode("utf-8")) > OUTPUT_LIMIT:  # can't happen with the limits above; a backstop
         encoded = json.dumps({"error": "Result too large"})
     sys.stdout.write(encoded)
