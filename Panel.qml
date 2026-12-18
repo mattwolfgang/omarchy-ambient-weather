@@ -355,10 +355,13 @@ Panel {
         boundsBehavior: Flickable.StopAtBounds
         interactive: contentHeight > height
 
-        // Settings toggle, top-right corner of the panel.
+        // Settings toggle, top-right corner of the panel. Inset by 11px
+        // (instead of 16px) so the glyph inside the 23px hover box aligns its
+        // visible right edge with the forecast temperatures at scroll.width - 16.
         PanelActionButton {
+          id: settingsToggleBtn
           z: 2
-          x: scroll.width - width - Style.space(16)
+          x: scroll.width - width - Style.space(11)
           iconText: root.showSettings ? "\uf00d" : "\uf013" // nf-fa-close / nf-fa-cog
           tooltipText: root.showSettings ? "Close settings" : "Settings"
           foreground: root.dim
@@ -380,9 +383,10 @@ Panel {
             spacing: Style.space(14)
 
             Row {
+              height: settingsToggleBtn.implicitHeight
               spacing: Style.space(6)
-              Caption { text: "\uf015"; font.pixelSize: Style.font.body } // nf-fa-home
-              Caption { text: (root.station ? root.station.name : "Weather Station").toUpperCase(); font.pixelSize: Style.font.body }
+              Caption { anchors.verticalCenter: parent.verticalCenter; text: "\uf015"; font.pixelSize: Style.font.body } // nf-fa-home
+              Caption { anchors.verticalCenter: parent.verticalCenter; text: (root.station ? root.station.name : "Weather Station").toUpperCase(); font.pixelSize: Style.font.body }
             }
 
             Row {
@@ -464,13 +468,27 @@ Panel {
           Column {
             id: forecastColumn
             x: scroll.width * 0.5
-            width: scroll.width * 0.5 - Style.space(48)
+            width: scroll.width * 0.5 - Style.space(16)
             spacing: Style.space(10)
 
             Row {
+              id: forecastHeader
+              width: Math.max(0, (settingsToggleBtn.x - forecastColumn.x) - Style.space(8))
+              height: settingsToggleBtn.implicitHeight
               spacing: Style.space(6)
-              Caption { text: "\uf041"; font.pixelSize: Style.font.body } // nf-fa-map_marker
-              Caption { text: (root.forecastPlace !== "" ? root.forecastPlace + " forecast" : "Forecast").toUpperCase(); font.pixelSize: Style.font.body }
+              Caption {
+                id: forecastPin
+                anchors.verticalCenter: parent.verticalCenter
+                text: "\uf041" // nf-fa-map_marker
+                font.pixelSize: Style.font.body
+              }
+              Caption {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(0, parent.width - forecastPin.implicitWidth - parent.spacing)
+                elide: Text.ElideRight
+                text: (root.forecastPlace !== "" ? root.forecastPlace + " forecast" : "Forecast").toUpperCase()
+                font.pixelSize: Style.font.body
+              }
             }
 
             Repeater {
@@ -501,11 +519,27 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
                   spacing: Style.space(1)
 
-                  Caption { text: modelData.name.toUpperCase(); font.pixelSize: Style.font.caption }
+                  // Put precipitation chance on the caption line beside the
+                  // period name so it never orphans onto a second line below
+                  // the forecast summary.
+                  Row {
+                    width: parent.width
+                    spacing: Style.space(8)
+                    Caption {
+                      text: modelData.name.toUpperCase()
+                      font.pixelSize: Style.font.caption
+                    }
+                    Caption {
+                      visible: modelData.precip > 0
+                      text: "\uf043 " + modelData.precip + "%" // nf-fa-tint
+                      font.pixelSize: Style.font.caption
+                      font.letterSpacing: 0.5
+                    }
+                  }
                   Text {
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: modelData.short + (modelData.precip > 0 ? "  ·   " + modelData.precip + "%" : "")
+                    text: modelData.short
                     wrapMode: Text.WordWrap
                     maximumLineCount: 2
                     elide: Text.ElideRight
@@ -554,9 +588,10 @@ Panel {
             spacing: Style.space(14)
 
             Row {
+              height: settingsToggleBtn.implicitHeight
               spacing: Style.space(6)
-              Caption { text: "\uf013"; font.pixelSize: Style.font.body } // nf-fa-cog
-              Caption { text: "STATION SETTINGS"; font.pixelSize: Style.font.body }
+              Caption { anchors.verticalCenter: parent.verticalCenter; text: "\uf013"; font.pixelSize: Style.font.body } // nf-fa-cog
+              Caption { anchors.verticalCenter: parent.verticalCenter; text: "STATION SETTINGS"; font.pixelSize: Style.font.body }
             }
 
             Text {
